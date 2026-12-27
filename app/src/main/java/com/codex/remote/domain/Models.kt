@@ -496,6 +496,8 @@ data class AppUiState(
     val isGoalLoading: Boolean = false,
     val goalError: String? = null,
     val timeline: List<TimelineItem> = emptyList(),
+    // Live turn snapshots belong to the open conversation, not to saved ThreadItems.
+    val turnDiffs: Map<String, String> = emptyMap(),
     val olderHistoryCursor: String? = null,
     val hasOlderHistory: Boolean = false,
     val isOlderHistoryLoading: Boolean = false,

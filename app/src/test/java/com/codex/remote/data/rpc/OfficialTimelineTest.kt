@@ -58,7 +58,7 @@ class OfficialTimelineTest {
             ],"nextCursor":"older"}""") else json("""{"data":[
                 {"turnId":"turn","item":{"id":"cmd","type":"commandExecution","command":"pwd"}},
                 {"turnId":"turn","item":{"id":"u","type":"userMessage","content":[]}}
-            ],"nextCursor":"older"}""")
+            ],"nextCursor":null}""")
         }
         val projected = json("""{"id":"turn","itemsView":"summary","items":[
             {"id":"u","type":"userMessage","content":[{"type":"text","text":"Question"}]},

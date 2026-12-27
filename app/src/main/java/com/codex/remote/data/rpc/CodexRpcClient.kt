@@ -44,13 +44,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -79,6 +80,9 @@ sealed interface AppServerEvent {
         val kind: TimelineKind,
         val delta: String,
     ) : AppServerEvent
+    data class TurnDiffUpdated(val threadId: String, val turnId: String, val diff: String) : AppServerEvent {
+        override fun toString() = "TurnDiffUpdated(length=${diff.length})"
+    }
     data class TurnRunning(
         val threadId: String?,
         val running: Boolean,
@@ -819,8 +823,11 @@ class CodexRpcClient(
                 _events.emit(AppServerEvent.ItemUpsert(params.string("threadId"),
                     TimelineItem("plan-$turnId", TimelineKind.PLAN, title = "计划", body = body, turnId = turnId)))
             }
-            // FileChange items are the durable per-file projection of the aggregate diff.
-            "turn/diff/updated" -> Unit
+            "turn/diff/updated" -> _events.emit(AppServerEvent.TurnDiffUpdated(
+                params.string("threadId")?.takeIf { it.isNotBlank() } ?: return,
+                params.string("turnId")?.takeIf { it.isNotBlank() } ?: return,
+                (params["diff"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return,
+            ))
             "turn/started", "turn/completed" -> {
                 val turn = params.obj("turn") ?: return
                 val event = parseTurnEvent(params.string("threadId"), turn, method == "turn/started")
@@ -1570,7 +1577,14 @@ internal class SavedHistoryReader(
         }
         if (result == null || result["data"] !is JsonArray) return@withContext singleTurnOrInline(threadId)
         val turns = result.array("data")
-        val timeline = project(threadId, turns, refresh = previousThread == threadId)
+        val timeline = try {
+            project(threadId, turns, refresh = previousThread == threadId)
+        } catch (error: RpcException) {
+            // Older services may expose turn summaries without item APIs. Request a
+            // full saved turn instead of publishing the summary as complete history.
+            if (mode != Mode.SUMMARY || !error.unsupportedHistoryRequest()) throw error
+            return@withContext singleTurnOrInline(threadId)
+        }
         previousThread = threadId
         if (timeline.isEmpty() && turns.isNotEmpty()) return@withContext singleTurnOrInline(threadId)
         RemoteThreadHistoryPage(timeline, result.string("nextCursor")?.takeIf(String::isNotBlank))
@@ -1583,7 +1597,7 @@ internal class SavedHistoryReader(
     ): List<TimelineItem> = withContext(Dispatchers.Default) {
         val timeline = mutableListOf<TimelineItem>()
         for (element in turns.asReversed()) {
-            val turn = element.asObject() ?: continue
+            val turn = element.asObject() ?: throw RpcException("电脑返回了无效的历史轮次")
             val summary = CodexRpcClient.parseTurnsTimeline(listOf(turn))
             val turnId = turn.string("id")
             val view = turn.string("itemsView")
@@ -1591,8 +1605,15 @@ internal class SavedHistoryReader(
             val incomplete = view == "notLoaded" || view == "summary" ||
                 (view == null && (summary.isEmpty() || refresh && element === turns.firstOrNull() &&
                     summary.none { it.kind == TimelineKind.AGENT }))
-            val details = if (incomplete && itemPagesAvailable && turnId != null)
-                turnItems(threadId, turnId) else emptyList()
+            val details = if (incomplete) {
+                if (turnId.isNullOrBlank()) throw RpcException("历史轮次缺少编号，无法加载完整记录")
+                val items = if (itemPagesAvailable) turnItems(threadId, turnId) else null
+                // Legacy snapshots without itemsView do not assert that data was omitted.
+                if (items == null && view != null) {
+                    throw RpcException("电脑上的 Codex 不支持读取完整的历史条目", -32601)
+                }
+                items.orEmpty()
+            } else emptyList()
             if (details.isEmpty()) timeline += summary
             else {
                 val byId = summary.associateBy { it.id }
@@ -1611,32 +1632,68 @@ internal class SavedHistoryReader(
 
     // Only expand the requested visible turn. Descending cursors are opaque and
     // exclusive; reverse the accumulated results once to restore creation order.
-    private suspend fun turnItems(threadId: String, turnId: String): List<TimelineItem> {
-        val rows = linkedMapOf<String, TimelineItem>()
+    private suspend fun turnItems(threadId: String, turnId: String): List<TimelineItem>? {
+        val rows = linkedMapOf<String, JsonObject>()
         val seen = mutableSetOf<String>()
         var cursor: String? = null
-        try {
-            withTimeoutOrNull(3_500) {
-                do {
-                    val result = page("thread/items/list", buildJsonObject {
-                        put("threadId", threadId)
-                        put("turnId", turnId)
-                        put("limit", 50)
-                        put("sortDirection", "desc")
-                        cursor?.let { put("cursor", it) }
-                    })
-                    for (entry in result.array("data")) {
-                        val row = entry.asObject()?.takeIf { it.string("turnId") == turnId } ?: continue
-                        val item = row.obj("item")?.let { CodexRpcClient.parseTimelineItem(it) } ?: continue
-                        rows.putIfAbsent(item.id, item.copy(turnId = turnId))
-                    }
-                    cursor = result.string("nextCursor")?.takeIf { it.isNotBlank() && seen.add(it) }
-                } while (cursor != null)
+        // Resume and history callers already impose deadlines. Cancellation, a
+        // missing page or a repeated cursor must not commit a truncated turn.
+        do {
+            currentCoroutineContext().ensureActive()
+            val result = try {
+                page("thread/items/list", buildJsonObject {
+                    put("threadId", threadId)
+                    put("turnId", turnId)
+                    put("limit", 50)
+                    put("sortDirection", "desc")
+                    cursor?.let { put("cursor", it) }
+                })
+            } catch (error: RpcException) {
+                if (cursor != null || !error.unsupportedHistoryRequest()) throw error
+                itemPagesAvailable = false
+                return null
             }
-        } catch (error: RpcException) {
-            if (error.unsupportedHistoryRequest()) itemPagesAvailable = false
+            for ((id, entry) in result.entriesForTurn(turnId)) {
+                if (id !in rows || rows.getValue(id).boolean("outputDeferred")) rows[id] = entry
+            }
+            cursor = result.string("nextCursor")?.takeIf(String::isNotBlank)
+            if (cursor != null && !seen.add(cursor)) throw RpcException("历史条目的分页游标重复，请刷新重试")
+        } while (cursor != null)
+
+        // thread/items/read returns canonical order, not the order requested.
+        // Resolve only the IDs explicitly deferred by this turn, in batches of
+        // at most 100, retaining the positions from thread/items/list.
+        val deferred = rows.filterValues { it.boolean("outputDeferred") }.keys
+        for (batch in deferred.chunked(100)) {
+            val result = page("thread/items/read", buildJsonObject {
+                put("threadId", threadId)
+                put("turnId", turnId)
+                put("itemIds", buildJsonArray { batch.forEach { add(JsonPrimitive(it)) } })
+            })
+            val missing = batch.toMutableSet()
+            for ((id, entry) in result.entriesForTurn(turnId)) {
+                if (id !in missing || entry.boolean("outputDeferred")) continue
+                if (entry.obj("item")?.string("type") != rows[id]?.obj("item")?.string("type")) continue
+                rows[id] = entry
+                missing.remove(id)
+            }
+            if (missing.isNotEmpty()) throw RpcException("电脑未返回完整的历史输出，请刷新重试")
         }
-        return rows.values.toList().asReversed()
+        return rows.values.mapNotNull { row ->
+            CodexRpcClient.parseTimelineItem(row.getValue("item"))?.copy(turnId = turnId)
+        }.asReversed()
+    }
+
+    private fun JsonObject.entriesForTurn(turnId: String): List<Pair<String, JsonObject>> {
+        val data = this["data"] as? JsonArray ?: throw RpcException("电脑未返回有效的历史条目分页")
+        return data.mapNotNull { raw ->
+            val entry = raw.asObject() ?: throw RpcException("电脑返回了无效的历史条目")
+            val owner = entry.string("turnId") ?: throw RpcException("历史条目缺少轮次编号")
+            if (owner != turnId) return@mapNotNull null
+            val id = entry.obj("item")?.string("id")?.takeIf(String::isNotBlank)
+                ?: throw RpcException("历史条目缺少编号")
+            id to entry
+        }
     }
 
     private suspend fun singleTurnOrInline(threadId: String): RemoteThreadHistoryPage {

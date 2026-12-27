@@ -1185,21 +1185,44 @@ private fun NewChat(
 internal data class TimelinePresentationItem(
     val item: TimelineItem,
     val sourceItemIds: List<String>,
+    val turnDiff: String? = null,
 )
 
 private data class HistoryScrollAnchor(val itemId: String, val itemOffset: Int)
 
-internal fun groupConsecutiveCommands(timeline: List<TimelineItem>): List<TimelinePresentationItem> = buildList {
+internal fun groupConsecutiveCommands(
+    timeline: List<TimelineItem>,
+    turnDiffs: Map<String, String> = emptyMap(),
+): List<TimelinePresentationItem> = buildList {
+    // Show each aggregate once, on the final file card of that turn. Shell edits
+    // can have a server diff but no fileChange item, so project a UI-only card.
+    val lastEdits = mutableMapOf<String, String>()
+    val lastRows = mutableMapOf<String, String>()
+    if (turnDiffs.isNotEmpty()) for (row in timeline) {
+        val turn = row.turnId ?: continue
+        if (turn !in turnDiffs) continue
+        lastRows[turn] = row.id
+        if (row.kind == TimelineKind.FILE_CHANGE) lastEdits[turn] = row.id
+    }
+    fun addAggregateIfNeeded(row: TimelineItem) {
+        val turn = row.turnId ?: return
+        if (turn in lastEdits || lastRows[turn] != row.id) return
+        val card = TimelineItem("turn-diff:$turn", TimelineKind.FILE_CHANGE, title = "本轮更改", turnId = turn)
+        add(TimelinePresentationItem(card, listOf(row.id), turnDiffs[turn]))
+    }
     var index = 0
     while (index < timeline.size) {
         val item = timeline[index]
         if (item.kind != TimelineKind.COMMAND) {
-            add(TimelinePresentationItem(item, listOf(item.id)))
+            val turn = item.turnId
+            val diff = if (turn != null && lastEdits[turn] == item.id) turnDiffs[turn] else null
+            add(TimelinePresentationItem(item, listOf(item.id), diff))
+            addAggregateIfNeeded(item)
             index++
             continue
         }
         var end = index + 1
-        while (end < timeline.size && timeline[end].kind == TimelineKind.COMMAND) end++
+        while (end < timeline.size && timeline[end].kind == TimelineKind.COMMAND && timeline[end].turnId == item.turnId) end++
         val commands = timeline.subList(index, end)
         if (commands.size == 1) {
             add(TimelinePresentationItem(item, listOf(item.id)))
@@ -1233,6 +1256,7 @@ internal fun groupConsecutiveCommands(timeline: List<TimelineItem>): List<Timeli
                 ),
             )
         }
+        addAggregateIfNeeded(commands.last())
         index = end
     }
 }
@@ -1250,7 +1274,9 @@ private fun Conversation(
 ) {
     val conversationKey = state.selectedThreadId ?: "project:${state.selectedProjectPath.orEmpty()}"
     val scrollScope = rememberCoroutineScope()
-    val presentationTimeline = remember(state.timeline) { groupConsecutiveCommands(state.timeline) }
+    val presentationTimeline = remember(state.timeline, state.turnDiffs) {
+        groupConsecutiveCommands(state.timeline, state.turnDiffs)
+    }
     var pendingHistoryAnchor by remember(conversationKey) { mutableStateOf<HistoryScrollAnchor?>(null) }
     var programmaticScroll by remember(conversationKey) { mutableStateOf(false) }
     val historyHeaderVisible = state.hasOlderHistory ||
@@ -1501,7 +1527,7 @@ private fun Conversation(
                         val item = presentation.item
                         Column(Modifier.widthIn(max = 820.dp).fillMaxWidth()) {
                             if (item.kind != TimelineKind.USER || item.body.isNotBlank() || item.attachments.isEmpty()) {
-                                TimelineRow(item, Modifier.fillMaxWidth(), presentation.sourceItemIds.size)
+                                TimelineRow(item, Modifier.fillMaxWidth(), presentation.sourceItemIds.size, presentation.turnDiff)
                             }
                             item.attachments.forEachIndexed { index, attachment ->
                                 ChatAttachment(attachment, "${item.id}-$index",
@@ -1584,7 +1610,7 @@ private const val MAX_BOTTOM_SCROLL_STEPS = 1_000
 private const val BOTTOM_LAYOUT_SETTLE_FRAMES = 8
 
 @Composable
-private fun TimelineRow(item: TimelineItem, modifier: Modifier, count: Int) {
+private fun TimelineRow(item: TimelineItem, modifier: Modifier, count: Int, turnDiff: String?) {
     when (item.kind) {
         TimelineKind.USER -> Row(modifier, horizontalArrangement = Arrangement.End) {
             Surface(
@@ -1644,7 +1670,7 @@ private fun TimelineRow(item: TimelineItem, modifier: Modifier, count: Int) {
             if (count > 1) item.body else listOf(item.title, item.body).filter { it.isNotBlank() }.joinToString("\n"), item.status,
             expansionKey = item.id, mono = true, autoCollapseOnComplete = true,
         )
-        TimelineKind.FILE_CHANGE -> FileChangesTool(item, modifier)
+        TimelineKind.FILE_CHANGE -> FileChangesTool(item, modifier, turnDiff)
         TimelineKind.TOOL -> if (item.attachment != null) {
             ChatAttachment(item.attachment, item.id, modifier)
         } else ExpandableTool(
@@ -1681,17 +1707,22 @@ private fun TimelineRow(item: TimelineItem, modifier: Modifier, count: Int) {
 }
 
 @Composable
-private fun FileChangesTool(item: TimelineItem, modifier: Modifier) {
+private fun FileChangesTool(item: TimelineItem, modifier: Modifier, turnDiff: String?) {
     var expanded by remember(item.id) { mutableStateOf(item.status.isTimelineItemRunning()) }
+    val canSwitch = turnDiff != null && item.fileChanges.isNotEmpty() && item.fileChanges.singleOrNull()?.diff != turnDiff
+    var showAggregate by remember(item.id, canSwitch) { mutableStateOf(false) }
+    val aggregate = turnDiff?.takeIf { item.fileChanges.isEmpty() || showAggregate }
     LaunchedEffect(item.id, item.status) {
         expanded = item.status.isTimelineItemRunning()
     }
-    val counts = item.fileChanges.fold(0 to 0) { total, change ->
-        val changeCounts = diffLineCounts(change.diff)
-        total.first + changeCounts.first to total.second + changeCounts.second
+    val counts = remember(aggregate, item.fileChanges) {
+        aggregate?.let(::diffLineCounts) ?: item.fileChanges.fold(0 to 0) { total, change ->
+            val changeCounts = diffLineCounts(change.diff)
+            total.first + changeCounts.first to total.second + changeCounts.second
+        }
     }
-    val title = when (item.fileChanges.size) {
-        0 -> item.title.ifBlank { "File changes" }
+    val title = if (aggregate != null) "本轮更改" else when (item.fileChanges.size) {
+        0 -> item.title.ifBlank { "文件更改" }
         1 -> item.fileChanges.first().path
         else -> "已编辑 ${item.fileChanges.size} 个文件"
     }
@@ -1731,9 +1762,16 @@ private fun FileChangesTool(item: TimelineItem, modifier: Modifier) {
             }
             if (expanded) {
                 HorizontalDivider()
-                if (item.fileChanges.isEmpty()) {
+                if (canSwitch) {
+                    TextButton(onClick = { showAggregate = !showAggregate }) {
+                        Text(if (showAggregate) "查看这次修改" else "查看本轮汇总")
+                    }
+                }
+                if (aggregate != null) {
+                    DiffBody(aggregate)
+                } else if (item.fileChanges.isEmpty()) {
                     Text(
-                        item.body.ifBlank { "No file details" },
+                        item.body.ifBlank { "暂无文件明细" },
                         modifier = Modifier.fillMaxWidth().padding(12.dp),
                         style = MonoText,
                     )
@@ -1785,27 +1823,30 @@ private fun FileChangeBlock(change: FileChangeSummary) {
                 )
             }
         }
-        if (change.diff.isNotBlank()) {
-            Column(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-                    .background(MaterialTheme.colorScheme.surface),
-            ) {
-                change.diff.lineSequence().forEach { line ->
-                    val background = when {
-                        line.startsWith("+") && !line.startsWith("+++") -> DiffGreen.copy(alpha = 0.55f)
-                        line.startsWith("-") && !line.startsWith("---") -> DiffRed.copy(alpha = 0.55f)
-                        else -> Color.Transparent
-                    }
-                    Text(
-                        line.ifEmpty { " " },
-                        modifier = Modifier.widthIn(min = 680.dp).background(background)
-                            .padding(horizontal = 12.dp, vertical = 1.dp),
-                        style = MonoText,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        softWrap = false,
-                    )
-                }
+        if (change.diff.isNotBlank()) DiffBody(change.diff)
+    }
+}
+
+@Composable
+private fun DiffBody(diff: String) {
+    Column(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+            .background(MaterialTheme.colorScheme.surface),
+    ) {
+        diff.lineSequence().forEach { line ->
+            val background = when {
+                line.startsWith("+") && !line.startsWith("+++") -> DiffGreen.copy(alpha = 0.55f)
+                line.startsWith("-") && !line.startsWith("---") -> DiffRed.copy(alpha = 0.55f)
+                else -> Color.Transparent
             }
+            Text(
+                line.ifEmpty { " " },
+                modifier = Modifier.widthIn(min = 680.dp).background(background)
+                    .padding(horizontal = 12.dp, vertical = 1.dp),
+                style = MonoText,
+                color = MaterialTheme.colorScheme.onSurface,
+                softWrap = false,
+            )
         }
     }
 }

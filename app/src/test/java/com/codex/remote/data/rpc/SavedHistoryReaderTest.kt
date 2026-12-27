@@ -3,6 +3,7 @@ package com.codex.remote.data.rpc
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
@@ -109,5 +110,89 @@ class SavedHistoryReaderTest {
             summary
         }
         assertEquals(history.latest("thread"), history.latest("thread"))
+    }
+
+    private val projectedTurn = json("""{"id":"turn","itemsView":"summary","items":[]}""")
+
+    @Test fun itemPagesMustFinishBeforeCommittingTheTurn() {
+        for (failure in listOf("denied", "missing", "loop")) {
+            var calls = 0
+            val history = SavedHistoryReader { method, params ->
+                assertEquals("thread/items/list", method)
+                assertTrue(++calls <= 2)
+                if ("cursor" in params) {
+                    if (failure == "denied") throw RpcException("Permission denied", -32000)
+                    if (failure == "missing") return@SavedHistoryReader json("{}")
+                }
+                json("""{"data":[{"turnId":"turn","item":{"type":"agentMessage","id":"a","text":"Newest"}}],"nextCursor":"more"}""")
+            }
+            val error = assertThrows(RpcException::class.java) {
+                runBlocking { history.project("thread", listOf(projectedTurn)) }
+            }
+            assertEquals(2, calls)
+            if (failure == "denied") assertEquals(-32000, error.code)
+        }
+    }
+
+    @Test fun unsupportedItemApiRetriesAFullTurnWithoutResuming() = runBlocking {
+        val methods = mutableListOf<String>()
+        val history = SavedHistoryReader { method, params ->
+            methods += method
+            when {
+                method == "thread/items/list" -> throw RpcException("Method not found", -32601)
+                params["itemsView"]?.jsonPrimitive?.content == "summary" ->
+                    json("""{"data":[$projectedTurn]}""")
+                else -> json("""{"data":[{"id":"turn","itemsView":"full","items":[
+                    {"type":"agentMessage","id":"reply","text":"Full reply"}
+                ]}],"nextCursor":"old"}""")
+            }
+        }
+        val page = history.latest("thread")
+        assertEquals(listOf("thread/turns/list", "thread/items/list", "thread/turns/list"), methods)
+        assertEquals("Full reply", page.timeline.single().body)
+        assertEquals("old", page.nextCursor)
+    }
+
+    private fun commandEntry(id: String, deferred: Boolean, turn: String = "turn") =
+        """{"turnId":"$turn","outputDeferred":$deferred,"item":{"type":"commandExecution","id":"$id","command":"pwd","aggregatedOutput":${if (deferred) "null" else "\"output-$id\""}}}"""
+
+    @Test fun deferredOutputsAreBatchedAndRestoredInTheirOriginalPosition() = runBlocking {
+        val batches = mutableListOf<Int>()
+        val history = SavedHistoryReader { method, params ->
+            assertEquals("thread", params.getValue("threadId").jsonPrimitive.content)
+            assertEquals("turn", params.getValue("turnId").jsonPrimitive.content)
+            assertEquals("true", params.getValue("deferImages").jsonPrimitive.content)
+            assertFalse(params.containsKey("deferOutput"))
+            if (method == "thread/items/list") {
+                val start = params["cursor"]?.jsonPrimitive?.content?.toInt() ?: 102
+                val stop = maxOf(1, start - 49)
+                val rows = (start downTo stop).joinToString(",") { commandEntry(it.toString(), it != 2) }
+                val cursor = if (stop > 1) "\"${stop - 1}\"" else "null"
+                json("""{"data":[$rows],"nextCursor":$cursor}""")
+            } else {
+                assertEquals("thread/items/read", method)
+                val ids = params.getValue("itemIds").jsonArray.map { it.jsonPrimitive.content }
+                batches.add(ids.size)
+                assertFalse("2" in ids)
+                val rows = ids.reversed().joinToString(",") { commandEntry(it, false) }
+                json("""{"data":[${commandEntry("extra", false)},$rows]}""")
+            }
+        }
+        val items = history.project("thread", listOf(projectedTurn))
+        assertEquals(listOf(100, 1), batches)
+        assertEquals((1..102).map { "output-$it" }, items.map { it.body })
+    }
+
+    @Test fun aDeferredRowCannotBeSatisfiedByAnUnrelatedOrIncompleteResponse() {
+        for (row in listOf("", commandEntry("id", true), commandEntry("id", false, "other"),
+            commandEntry("different", false))) {
+            val history = SavedHistoryReader { method, _ ->
+                if (method == "thread/items/list") json("""{"data":[${commandEntry("id", true)}]}""")
+                else json("""{"data":[$row]}""")
+            }
+            assertThrows(RpcException::class.java) {
+                runBlocking { history.project("thread", listOf(projectedTurn)) }
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 # 第一次连接电脑
 
-[返回首页](../README.md) · [网络与实测](networking.md) · [常见问题](troubleshooting.md)
+[返回首页](../README.md) · [原生远程与 SSH 怎么选](why-ssh.md) · [网络与实测](networking.md) · [常见问题](troubleshooting.md)
 
 手机通过 SSH 登录你指定的电脑，再调用该用户环境里的 Codex。**手机无需登录电脑使用的 ChatGPT 账号。** 电脑需要开机、能接受 SSH 登录，并且目标用户能正常使用 Codex。已有这些条件时，直接跳到[添加电脑](#添加电脑)，无需额外部署随行的服务端。
 

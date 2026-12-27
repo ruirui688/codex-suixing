@@ -413,6 +413,7 @@ class AppViewModel(application: Application, autoRestore: Boolean = true) : Andr
                         reconnectAttempt = 0, restoringSession = false,
                         selectedThreadId = resumedThread?.id,
                         timeline = if (resumedThread != null) it.timeline else emptyList(),
+                        turnDiffs = emptyMap(),
                         readOnlyThreadId = null, savedHistoryError = null,
                         isStatusLoading = false, statusError = null, refreshingSaved = false,
                         approvalPolicy = "on-request", approvalsReviewer = "user",
@@ -528,7 +529,7 @@ class AppViewModel(application: Application, autoRestore: Boolean = true) : Andr
                     isGoalLoading = false,
                     goalError = null,
                     threadTokenUsage = null,
-                    timeline = emptyList(),
+                    timeline = emptyList(), turnDiffs = emptyMap(),
                     olderHistoryCursor = null,
                     hasOlderHistory = false,
                     isOlderHistoryLoading = false,
@@ -551,7 +552,7 @@ class AppViewModel(application: Application, autoRestore: Boolean = true) : Andr
                 isGoalLoading = false,
                 goalError = null,
                 threadTokenUsage = null,
-                timeline = emptyList(),
+                timeline = emptyList(), turnDiffs = emptyMap(),
                 olderHistoryCursor = null,
                 hasOlderHistory = false,
                 isOlderHistoryLoading = false,
@@ -614,6 +615,7 @@ class AppViewModel(application: Application, autoRestore: Boolean = true) : Andr
                     goalError = null,
                     threadTokenUsage = null,
                     timeline = if (it.selectedThreadId == thread.id) it.timeline else emptyList(),
+                    turnDiffs = if (it.selectedThreadId == thread.id) it.turnDiffs else emptyMap(),
                     savedHistoryError = null, refreshingSaved = false,
                     olderHistoryCursor = null,
                     hasOlderHistory = false,
@@ -644,7 +646,8 @@ class AppViewModel(application: Application, autoRestore: Boolean = true) : Andr
                     } else if (error.isTemporaryDrop()) {
                         connectionLost(client)
                     } else {
-                        _state.update { it.copy(isGoalLoading = false, isTurnRunning = false, selectedThreadId = null, timeline = emptyList()) }
+                        _state.update { it.copy(isGoalLoading = false, isTurnRunning = false, selectedThreadId = null,
+                            timeline = emptyList(), turnDiffs = emptyMap()) }
                         showError(error)
                     }
                     return@launch
@@ -1103,6 +1106,7 @@ class AppViewModel(application: Application, autoRestore: Boolean = true) : Andr
                         goalError = null,
                         threadTokenUsage = null,
                         timeline = forked.session.timeline,
+                        turnDiffs = emptyMap(),
                         olderHistoryCursor = forked.session.olderHistoryCursor,
                         hasOlderHistory = forked.session.olderHistoryCursor != null,
                         isOlderHistoryLoading = false,
@@ -1563,6 +1567,7 @@ class AppViewModel(application: Application, autoRestore: Boolean = true) : Andr
                         else state
                     }
                     is AppServerEvent.ItemDelta -> _state.update { it.withItemDelta(event) }
+                    is AppServerEvent.TurnDiffUpdated -> _state.update { it.withTurnDiff(event) }
                     is AppServerEvent.TurnRunning -> {
                         if (!_state.value.acceptsThreadEvent(event.threadId)) return@collect
                         turnEventVersion++
@@ -1785,6 +1790,7 @@ class AppViewModel(application: Application, autoRestore: Boolean = true) : Andr
                             projects = projects,
                             selectedProjectPath = selectedPath,
                             selectedThreadId = selectedThreadId,
+                            turnDiffs = if (selectedThreadId == null) emptyMap() else state.turnDiffs,
                             threadGoal = if (selectedThreadId == null) null else state.threadGoal,
                             isGoalLoading = if (selectedThreadId == null) false else state.isGoalLoading,
                             goalError = if (selectedThreadId == null) null else state.goalError,
@@ -1931,6 +1937,13 @@ internal fun AppUiState.withItemDelta(event: AppServerEvent.ItemDelta): AppUiSta
     return copy(timeline = timeline.toMutableList().also {
         it[index] = old.copy(body = old.body + event.delta, turnId = event.turnId ?: old.turnId)
     })
+}
+
+internal fun AppUiState.withTurnDiff(event: AppServerEvent.TurnDiffUpdated): AppUiState {
+    if (!acceptsThreadEvent(event.threadId)) return this
+    if (activeTurnId != event.turnId && timeline.none { it.turnId == event.turnId }) return this
+    return copy(turnDiffs = if (event.diff.isBlank()) turnDiffs - event.turnId
+        else turnDiffs + (event.turnId to event.diff))
 }
 
 internal fun AppUiState.withTurnEvent(event: AppServerEvent.TurnRunning): AppUiState {

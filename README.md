@@ -6,7 +6,7 @@
 
 Android · Kotlin · Jetpack Compose · SSH
 
-[开始连接](docs/setup.md) · [直连和延迟实测](docs/networking.md) · [常见问题](docs/troubleshooting.md) · [实现原理](docs/architecture.md) · [安全说明](SECURITY.md)
+[为什么用 SSH](docs/why-ssh.md) · [开始连接](docs/setup.md) · [直连和延迟实测](docs/networking.md) · [常见问题](docs/troubleshooting.md) · [实现原理](docs/architecture.md) · [安全说明](SECURITY.md)
 
 <img src="docs/images/hosts.png" alt="同时连接两台电脑" width="30%"> &nbsp; <img src="docs/images/chat.png" alt="远程对话与工具调用" width="30%"> &nbsp; <img src="docs/images/quota.png" alt="远程账号、剩余额度、重置时间和延迟" width="30%">
 
@@ -19,6 +19,14 @@ Android · Kotlin · Jetpack Compose · SSH
 Codex 随行是一款独立开发者维护的 Android 客户端，基于 [Codex Remote for Android](https://github.com/liuhao-labs/codex-remote-android) 改进。它通过 SSH 调用电脑上的 Codex，支持使用现有的 Tailscale 网络。手机无需登录同一个 ChatGPT 账号，电脑需要有可用的 Codex 身份。项目与命令留在远端环境执行，模型请求仍按那台电脑上的 Codex 配置发送。
 
 > **能否接着操作桌面正在运行的对话？** 取决于两端是否接入同一个支持共享的 Codex 服务。如果远端只允许读取历史，应用会明确显示「只读」，保留桌面上的任务和写入锁。详见[两种连接模式](docs/architecture.md#共享服务和独立进程)。
+
+## ChatGPT 已经有远程功能，为什么还做随行？
+
+假设你家里和办公室各有一台电脑，两边都配好了 Codex，却用着不同的账号。出门时，你只想知道测试跑完了没，再给其中一台补一句「先别部署」。
+
+[ChatGPT 原生远程](https://developers.openai.com/codex/remote-connections/)支持多台主机。手机与配对的桌面端需要使用同一 ChatGPT 账号和工作区。对已经用 SSH 管理多台电脑、每台电脑有独立开发环境的人来说，这个要求有时不方便。
+
+随行参考桌面端连接 SSH 项目的方式，把 SSH 客户端放到手机里。手机用各台电脑认可的密钥登录，Codex 沿用目标环境的身份。你可以在家用局域网，在外用 Tailscale 等私有网络。**手机能连上目标电脑的 SSH 服务就够了，模型访问仍由电脑负责。** [了解两种方式的取舍、账号边界和网络要求](docs/why-ssh.md)。
 
 ## 能做什么
 
