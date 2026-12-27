@@ -1,0 +1,14 @@
+Codex Suixing / Codex 随行
+https://github.com/ruirui688/codex-suixing
+
+This project is derived from Codex Remote for Android by Hao Liu.
+Copyright 2026 Hao Liu
+https://github.com/liuhao-labs/codex-remote-android
+Upstream v0.1.2 (372581ad5cc66677d5322a9a447a03277d36ce15)
+
+The Suixing contributors modified the Android client, its user interface,
+transport, session management, authentication, tests, build and documentation.
+See CHANGELOG.md for details. Distributed under the Apache License, Version 2.0.
+
+This independent community project is not an official OpenAI or Tailscale app.
+All product names and trademarks belong to their respective owners.
